@@ -1,0 +1,255 @@
+##############################################################
+# scan-external.yml
+#
+# Scan any public GitHub repository for security vulnerabilities.
+# Use this to:
+#   - Contribute security findings to open source projects
+#   - Research the security posture of public repos
+#   - Generate SARIF reports for responsible disclosure
+#
+# Usage:
+#   1. Go to Actions tab
+#   2. Select "Scan External Repository"
+#   3. Click "Run workflow"
+#   4. Enter the target repository URL
+#
+# After scanning:
+#   - Download the SARIF report from the workflow artifacts
+#   - Review findings and open a PR or issue in the target repo
+##############################################################
+
+name: Scan External Repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: "Public GitHub repository URL to scan"
+        required: true
+        default: "https://github.com/owner/repo"
+      run_sast:
+        description: "Run SAST (Opengrep)"
+        required: false
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+      run_secrets:
+        description: "Run Secrets Detection (Gitleaks)"
+        required: false
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+      run_sca:
+        description: "Run SCA (Trivy filesystem)"
+        required: false
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+      run_container:
+        description: "Run Container scan (Trivy image — requires Dockerfile)"
+        required: false
+        default: "false"
+        type: choice
+        options: ["true", "false"]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  setup:
+    name: Clone Target Repository
+    runs-on: ubuntu-latest
+    outputs:
+      repo_name: ${{ steps.info.outputs.repo_name }}
+    steps:
+      - name: Extract repo info
+        id: info
+        run: |
+          URL="${{ inputs.repo_url }}"
+          REPO_NAME=$(basename $URL .git)
+          echo "repo_name=$REPO_NAME" >> $GITHUB_OUTPUT
+          echo "Scanning: $URL"
+
+      - name: Clone target repository
+        run: |
+          git clone --depth=50 "${{ inputs.repo_url }}" target-repo
+          echo "Repository cloned successfully"
+          echo "Files: $(find target-repo -type f | wc -l)"
+
+      - name: Upload cloned repo
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
+        with:
+          name: target-repo
+          path: target-repo/
+          retention-days: 1
+
+  sast:
+    name: "g1 — SAST (Opengrep)"
+    runs-on: ubuntu-latest
+    needs: setup
+    if: inputs.run_sast == 'true'
+    steps:
+      - name: Download target repo
+        uses: actions/download-artifact@fa0a91b85d4f404e444306234fa0d38f39f03d7f  # v4.1.8
+        with:
+          name: target-repo
+          path: target-repo
+
+      - name: Install Opengrep
+        run: |
+          wget -q https://github.com/opengrep/opengrep/releases/latest/download/opengrep-linux-amd64 \
+            -O /usr/local/bin/opengrep
+          chmod +x /usr/local/bin/opengrep
+
+      - name: Run Opengrep SAST
+        run: |
+          opengrep scan \
+            --config auto,p/owasp-top-ten \
+            --sarif-output opengrep.sarif \
+            target-repo/ || true
+
+      - name: Upload SARIF report
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
+        if: always()
+        with:
+          name: "report-sast-${{ needs.setup.outputs.repo_name }}"
+          path: opengrep.sarif
+
+  secrets:
+    name: "g2 — Secrets (Gitleaks)"
+    runs-on: ubuntu-latest
+    needs: setup
+    if: inputs.run_secrets == 'true'
+    steps:
+      - name: Download target repo
+        uses: actions/download-artifact@fa0a91b85d4f404e444306234fa0d38f39f03d7f  # v4.1.8
+        with:
+          name: target-repo
+          path: target-repo
+
+      - name: Run Gitleaks
+        run: |
+          docker run --rm \
+            -v "$PWD/target-repo:/repo" \
+            zricethezav/gitleaks:latest \
+            detect \
+            --source /repo \
+            --report-format sarif \
+            --report-path /repo/gitleaks.sarif \
+            --exit-code 0
+
+      - name: Upload SARIF report
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
+        if: always()
+        with:
+          name: "report-secrets-${{ needs.setup.outputs.repo_name }}"
+          path: target-repo/gitleaks.sarif
+
+  sca:
+    name: "g3 — SCA (Trivy filesystem)"
+    runs-on: ubuntu-latest
+    needs: setup
+    if: inputs.run_sca == 'true'
+    steps:
+      - name: Download target repo
+        uses: actions/download-artifact@fa0a91b85d4f404e444306234fa0d38f39f03d7f  # v4.1.8
+        with:
+          name: target-repo
+          path: target-repo
+
+      - name: Run Trivy filesystem scan
+        uses: aquasecurity/trivy-action@18f2505d82f87ceef0eb4b2bec7e0e9df68c9a69  # 0.29.0
+        with:
+          scan-type: fs
+          scan-ref: target-repo
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-sca.sarif
+          exit-code: 0
+
+      - name: Upload SARIF report
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
+        if: always()
+        with:
+          name: "report-sca-${{ needs.setup.outputs.repo_name }}"
+          path: trivy-sca.sarif
+
+  container:
+    name: "g4 — Container (Trivy image)"
+    runs-on: ubuntu-latest
+    needs: setup
+    if: inputs.run_container == 'true'
+    steps:
+      - name: Download target repo
+        uses: actions/download-artifact@fa0a91b85d4f404e444306234fa0d38f39f03d7f  # v4.1.8
+        with:
+          name: target-repo
+          path: target-repo
+
+      - name: Build Docker image
+        run: |
+          cd target-repo
+          if [ -f Dockerfile ]; then
+            docker build -t external-scan:latest .
+            echo "Image built successfully"
+          else
+            echo "No Dockerfile found — skipping container scan"
+            exit 0
+          fi
+
+      - name: Run Trivy container scan
+        uses: aquasecurity/trivy-action@18f2505d82f87ceef0eb4b2bec7e0e9df68c9a69  # 0.29.0
+        with:
+          scan-type: image
+          image-ref: "external-scan:latest"
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-container.sarif
+          exit-code: 0
+
+      - name: Upload SARIF report
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
+        if: always()
+        with:
+          name: "report-container-${{ needs.setup.outputs.repo_name }}"
+          path: trivy-container.sarif
+
+  summary:
+    name: Scan Summary
+    runs-on: ubuntu-latest
+    needs: [sast, secrets, sca, container]
+    if: always()
+    steps:
+      - name: Download all reports
+        uses: actions/download-artifact@fa0a91b85d4f404e444306234fa0d38f39f03d7f  # v4.1.8
+        with:
+          path: all-reports
+          pattern: "report-*"
+
+      - name: Generate summary
+        run: |
+          echo "## Security Scan Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Target:** ${{ inputs.repo_url }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Gate | Status | Findings |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|--------|----------|" >> $GITHUB_STEP_SUMMARY
+
+          for report in all-reports/**/*.sarif; do
+            if [ -f "$report" ]; then
+              tool=$(dirname $report | xargs basename | sed 's/report-//' | cut -d- -f1)
+              count=$(cat $report | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)
+          total=sum(len(r.get('results',[])) for r in d.get('runs',[]))
+          print(total)
+          " 2>/dev/null || echo "?")
+              echo "| $tool | completed | $count |" >> $GITHUB_STEP_SUMMARY
+            fi
+          done
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Download the SARIF reports from the artifacts section above." >> $GITHUB_STEP_SUMMARY
+          echo "Review findings and consider opening an issue or PR in the target repository." >> $GITHUB_STEP_SUMMARY

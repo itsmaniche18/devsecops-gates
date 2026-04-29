@@ -1,0 +1,136 @@
+##############################################################
+# examples/java/security-scan.yml
+#
+# Security scan configured for Java applications (Maven/Gradle).
+# Copy this file to .github/workflows/security-scan.yml
+# in your Java repository.
+#
+# Opengrep rules: java, owasp-top-ten
+# Trivy reads: pom.xml, build.gradle, gradle.lockfile
+##############################################################
+
+name: Security Scan (Java)
+
+on:
+  pull_request:
+    branches: ["**"]
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  issues: write
+
+jobs:
+  opengrep:
+    name: "g1 — SAST (Opengrep)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install Opengrep
+        run: |
+          wget -q https://github.com/opengrep/opengrep/releases/latest/download/opengrep-linux-amd64 \
+            -O /usr/local/bin/opengrep && chmod +x /usr/local/bin/opengrep
+      - name: Run Opengrep (Java)
+        run: |
+          opengrep scan \
+            --config auto,p/java,p/owasp-top-ten \
+            --sarif-output opengrep.sarif \
+            . || true
+      - uses: github/codeql-action/upload-sarif@b6a472f63d85b9c78a3ac5e89e0239ef6ae0b80f
+        if: always()
+        with:
+          sarif_file: opengrep.sarif
+          category: opengrep-sast
+      - uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b
+        if: always()
+        with:
+          name: opengrep-sarif
+          path: opengrep.sarif
+
+  gitleaks:
+    name: "g2 — Secrets (Gitleaks)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Run Gitleaks
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/repo" \
+            zricethezav/gitleaks:latest \
+            detect --source /repo \
+            --report-format sarif --report-path /repo/gitleaks.sarif \
+            --exit-code 0
+      - uses: github/codeql-action/upload-sarif@b6a472f63d85b9c78a3ac5e89e0239ef6ae0b80f
+        if: always()
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks-secrets
+      - uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b
+        if: always()
+        with:
+          name: gitleaks-sarif
+          path: gitleaks.sarif
+
+  trivy-sca:
+    name: "g3 — SCA (Trivy — pom.xml / build.gradle)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: aquasecurity/trivy-action@18f2505d82f87ceef0eb4b2bec7e0e9df68c9a69
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-sca.sarif
+          exit-code: 0
+      - uses: github/codeql-action/upload-sarif@b6a472f63d85b9c78a3ac5e89e0239ef6ae0b80f
+        if: always()
+        with:
+          sarif_file: trivy-sca.sarif
+          category: trivy-sca
+      - uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b
+        if: always()
+        with:
+          name: trivy-sca-sarif
+          path: trivy-sca.sarif
+
+  trivy-container:
+    name: "g4 — Container (Trivy image)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Set up JDK 17
+        uses: actions/setup-java@3a4f6e1af504a6e1a5b862bc744634b99f56017f  # v4.7.0
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - name: Build with Maven
+        run: mvn -q package -DskipTests || true
+        # For Gradle: ./gradlew build -x test || true
+      - name: Build Docker image
+        run: docker build -t scan-target:${{ github.sha }} .
+      - uses: aquasecurity/trivy-action@18f2505d82f87ceef0eb4b2bec7e0e9df68c9a69
+        with:
+          scan-type: image
+          image-ref: "scan-target:${{ github.sha }}"
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-container.sarif
+          exit-code: 0
+      - uses: github/codeql-action/upload-sarif@b6a472f63d85b9c78a3ac5e89e0239ef6ae0b80f
+        if: always()
+        with:
+          sarif_file: trivy-container.sarif
+          category: trivy-container
+      - uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b
+        if: always()
+        with:
+          name: trivy-container-sarif
+          path: trivy-container.sarif

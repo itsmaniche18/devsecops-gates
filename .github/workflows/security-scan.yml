@@ -1,0 +1,285 @@
+##############################################################
+# security-scan.yml
+#
+# Scan-only DevSecOps pipeline — no deployment, no cloud account required.
+# Works with any language, any containerised application.
+#
+# Triggers: Pull Request to any branch, or manual trigger.
+# All findings uploaded to GitHub Security tab (SARIF) automatically.
+# DefectDojo upload is optional — set DEFECTDOJO_URL secret to enable.
+#
+# Gates:
+#   g1 — Opengrep  (SAST)             Pre-build, parallel
+#   g2 — Gitleaks  (Secrets)          Pre-build, parallel
+#   g3 — Trivy fs  (SCA)              Pre-build, parallel
+#   g4 — Trivy img (Container)        Post-build
+#   g5 — OWASP ZAP (DAST)             Runtime (requires SANDBOX_URL)
+##############################################################
+
+name: Security Scan
+
+on:
+  pull_request:
+    branches: ["**"]          # Run on PR to any branch
+  push:
+    branches: [main, master]  # Also run on direct push to main
+  workflow_dispatch:           # Allow manual trigger from GitHub UI
+    inputs:
+      sandbox_url:
+        description: "URL of running application for DAST scan (optional)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  security-events: write      # Required for SARIF upload to GitHub Security tab
+  issues: write
+
+jobs:
+  ##############################################################
+  # g1 — Opengrep (SAST)
+  # Detects: SQL injection, XSS, insecure code patterns, OWASP Top 10
+  # Change --config to match your language:
+  #   PHP:        auto,p/php,p/owasp-top-ten
+  #   Python:     auto,p/python,p/owasp-top-ten
+  #   Java:       auto,p/java,p/owasp-top-ten
+  #   JavaScript: auto,p/javascript,p/owasp-top-ten
+  #   Go:         auto,p/golang,p/owasp-top-ten
+  #   Ruby:       auto,p/ruby,p/owasp-top-ten
+  ##############################################################
+  opengrep:
+    name: "g1 — SAST (Opengrep)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Install Opengrep
+        run: |
+          wget -q https://github.com/opengrep/opengrep/releases/latest/download/opengrep-linux-amd64 \
+            -O /usr/local/bin/opengrep
+          chmod +x /usr/local/bin/opengrep
+
+      - name: Run Opengrep SAST
+        run: |
+          opengrep scan \
+            --config auto,p/owasp-top-ten \
+            --sarif-output opengrep.sarif \
+            --error \
+            . || true
+        # Remove '|| true' in production to enforce blocking
+
+      - name: Upload SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@b6a472f63d85b9c78a3ac5e89e0239ef6ae0b80f  # v3.28.1
+        if: always()
+        with:
+          sarif_file: opengrep.sarif
+          category: opengrep-sast
+
+      - name: Upload SARIF as artifact
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
+        if: always()
+        with:
+          name: opengrep-sarif
+          path: opengrep.sarif
+
+  ##############################################################
+  # g2 — Gitleaks (Secrets Detection)
+  # Detects: API keys, credentials, private keys, tokens (150+ patterns)
+  ##############################################################
+  gitleaks:
+    name: "g2 — Secrets (Gitleaks)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 0  # Full history for complete secret scan
+
+      - name: Run Gitleaks
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/repo" \
+            zricethezav/gitleaks:latest \
+            detect \
+            --source /repo \
+            --report-format sarif \
+            --report-path /repo/gitleaks.sarif \
+            --exit-code 0
+        # Change --exit-code to 1 in production to enforce blocking
+
+      - name: Upload SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@b6a472f63d85b9c78a3ac5e89e0239ef6ae0b80f  # v3.28.1
+        if: always()
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks-secrets
+
+      - name: Upload SARIF as artifact
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
+        if: always()
+        with:
+          name: gitleaks-sarif
+          path: gitleaks.sarif
+
+  ##############################################################
+  # g3 — Trivy Filesystem (SCA)
+  # Detects: Vulnerable dependencies via lock file scanning
+  # Supports: composer.lock, package-lock.json, requirements.txt,
+  #           pom.xml, go.sum, Gemfile.lock, Cargo.lock, and more
+  ##############################################################
+  trivy-sca:
+    name: "g3 — SCA (Trivy filesystem)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Run Trivy filesystem scan
+        uses: aquasecurity/trivy-action@18f2505d82f87ceef0eb4b2bec7e0e9df68c9a69  # 0.29.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-sca.sarif
+          exit-code: 0
+        # Change exit-code to 1 in production to enforce blocking
+
+      - name: Upload SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@b6a472f63d85b9c78a3ac5e89e0239ef6ae0b80f  # v3.28.1
+        if: always()
+        with:
+          sarif_file: trivy-sca.sarif
+          category: trivy-sca
+
+      - name: Upload SARIF as artifact
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
+        if: always()
+        with:
+          name: trivy-sca-sarif
+          path: trivy-sca.sarif
+
+  ##############################################################
+  # g4 — Trivy Container Image Scan
+  # Detects: OS-level CVEs and app-level CVEs in Docker image
+  # Requires: Dockerfile in repository root (or specify path below)
+  ##############################################################
+  trivy-container:
+    name: "g4 — Container (Trivy image)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Build Docker image
+        run: |
+          docker build -t scan-target:${{ github.sha }} .
+        # If your Dockerfile is not in the root, specify the path:
+        # docker build -f path/to/Dockerfile -t scan-target:${{ github.sha }} .
+
+      - name: Run Trivy container scan
+        uses: aquasecurity/trivy-action@18f2505d82f87ceef0eb4b2bec7e0e9df68c9a69  # 0.29.0
+        with:
+          scan-type: image
+          image-ref: "scan-target:${{ github.sha }}"
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-container.sarif
+          exit-code: 0
+        # Change exit-code to 1 in production to enforce blocking
+
+      - name: Upload SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@b6a472f63d85b9c78a3ac5e89e0239ef6ae0b80f  # v3.28.1
+        if: always()
+        with:
+          sarif_file: trivy-container.sarif
+          category: trivy-container
+
+      - name: Upload SARIF as artifact
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
+        if: always()
+        with:
+          name: trivy-container-sarif
+          path: trivy-container.sarif
+
+  ##############################################################
+  # g5 — OWASP ZAP (DAST)
+  # Detects: Runtime vulnerabilities in a running application
+  # Requires: SANDBOX_URL secret or workflow_dispatch input
+  # Skip this gate if no running application is available
+  ##############################################################
+  zap-dast:
+    name: "g5 — DAST (OWASP ZAP)"
+    runs-on: ubuntu-latest
+    if: ${{ secrets.SANDBOX_URL != '' || inputs.sandbox_url != '' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Set target URL
+        id: target
+        run: |
+          URL="${{ inputs.sandbox_url || secrets.SANDBOX_URL }}"
+          echo "url=$URL" >> $GITHUB_OUTPUT
+
+      - name: Run OWASP ZAP full scan
+        uses: zaproxy/action-full-scan@70c8e4b9a8a3c1cda4cc47f81afec6e40e892f58  # v0.12.0
+        with:
+          target: ${{ steps.target.outputs.url }}
+          fail_action: false
+          # Change fail_action to true in production to enforce blocking
+          artifact_name: zap-report
+
+      - name: Upload SARIF as artifact
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
+        if: always()
+        with:
+          name: zap-report
+          path: report_html.html
+
+  ##############################################################
+  # DefectDojo Upload (optional)
+  # Only runs if DEFECTDOJO_URL secret is configured
+  # Centralises all findings across all gates
+  ##############################################################
+  defectdojo:
+    name: "DefectDojo — Centralised Reporting"
+    runs-on: ubuntu-latest
+    needs: [opengrep, gitleaks, trivy-sca, trivy-container]
+    if: always() && secrets.DEFECTDOJO_URL != ''
+    steps:
+      - name: Download all SARIF artifacts
+        uses: actions/download-artifact@fa0a91b85d4f404e444306234fa0d38f39f03d7f  # v4.1.8
+        with:
+          path: sarif-reports
+
+      - name: Upload to DefectDojo
+        run: |
+          for sarif in sarif-reports/**/*.sarif; do
+            tool=$(basename $(dirname $sarif))
+            echo "Uploading: $sarif (tool: $tool)"
+            engagement_var="DD_ENGAGEMENT_$(echo $tool | tr '[:lower:]-' '[:upper:]_')"
+            engagement_id="${!engagement_var}"
+
+            if [ -z "$engagement_id" ]; then
+              echo "No engagement ID for $tool — skipping"
+              continue
+            fi
+
+            curl -s -X POST \
+              "${{ secrets.DEFECTDOJO_URL }}/api/v2/import-scan/" \
+              -H "Authorization: Token ${{ secrets.DEFECTDOJO_TOKEN }}" \
+              -F "scan_type=SARIF" \
+              -F "engagement=$engagement_id" \
+              -F "file=@$sarif" \
+              -F "close_old_findings=true" \
+              -F "deduplication_on_engagement=true" \
+              -o /dev/null
+          done
+        env:
+          DD_ENGAGEMENT_OPENGREP_SARIF: ${{ secrets.DD_ENGAGEMENT_OPENGREP }}
+          DD_ENGAGEMENT_GITLEAKS_SARIF: ${{ secrets.DD_ENGAGEMENT_GITLEAKS }}
+          DD_ENGAGEMENT_TRIVY_SCA_SARIF: ${{ secrets.DD_ENGAGEMENT_TRIVY_SCA }}
+          DD_ENGAGEMENT_TRIVY_CONTAINER_SARIF: ${{ secrets.DD_ENGAGEMENT_TRIVY_CONTAINER }}
